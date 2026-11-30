@@ -186,6 +186,31 @@ app.post('/api/leads', async (req, res) => {
   }
 });
 
+// JV Tek's PL tab (Rylan 11/30: "make the leads that come in from them morph into our sales process and go into jv tek"): tell
+// JV Tek the new lead's id; it reads the lead back from GET /api/leads/propertyleads?id= and texts them like a Meta lead.
+// Nothing secret travels — JV Tek never trusts the ping, and it also catches up once a minute on its own.
+const JVTEK_PL_URL = process.env.JVTEK_PL_URL || 'https://spencers-list.vercel.app/api/pl-inbound';
+function pingJvTekPl(id) {
+  fetch(JVTEK_PL_URL, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ crm_id: id }),
+                        signal: AbortSignal.timeout(15000) })
+    .then((r) => r.text().then((t) => console.log('[propertyleads] JV Tek:', r.status, t.slice(0, 200))))
+    .catch((e) => console.error('[propertyleads] JV Tek ping failed (it catches up within a minute):', String(e)));
+}
+
+// GET /api/leads/propertyleads?after=<id> | ?id=<id> — the PL leads JV Tek pulls (oldest first, 50 at a time)
+app.get('/api/leads/propertyleads', async (req, res) => {
+  try {
+    const id = parseInt(req.query.id, 10), after = parseInt(req.query.after, 10);
+    const r = Number.isFinite(id)
+      ? await pool.query("SELECT * FROM leads WHERE id = $1 AND source = 'propertyleads'", [id])
+      : await pool.query("SELECT * FROM leads WHERE source = 'propertyleads' AND id > $1 ORDER BY id LIMIT 50", [Number.isFinite(after) ? after : 0]);
+    res.json(r.rows);
+  } catch (err) {
+    console.error('Error reading propertyleads:', err);
+    res.status(500).json({ error: 'Failed to read leads' });
+  }
+});
+
 // POST /api/leads/propertyleads — webhook ingest from PropertyLeads.com
 // Optional auth: if PROPERTYLEADS_WEBHOOK_TOKEN is set, require ?token= match.
 app.post('/api/leads/propertyleads', async (req, res) => {
@@ -260,21 +285,24 @@ app.post('/api/leads/propertyleads', async (req, res) => {
       }
     } catch (e) { /* use default */ }
 
+    // PL's own fields (asking price, how long owned, occupancy, comments, lead id / cost, the address parts) are kept in
+    // extra_data so JV Tek's PL tab can show them (Rylan 11/30)
     const result = await pool.query(
       `INSERT INTO leads (
         first_name, last_name, email, phone, property_address,
         wants_to_sell, timeline, repairs, sell_reason,
-        stage, source, notes
-      ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12)
+        stage, source, notes, extra_data
+      ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13)
       RETURNING *`,
       [first_name, last_name, email, phone, property_address,
        wants_to_sell, timeline, repairs, sell_reason,
-       defaultStage, 'propertyleads', notes]
+       defaultStage, 'propertyleads', notes, JSON.stringify(p)]
     );
 
     const newLead = result.rows[0];
     res.status(201).json(newLead);
     notifySlack(newLead);
+    pingJvTekPl(newLead.id);
   } catch (err) {
     console.error('Error creating propertyleads lead:', err);
     res.status(500).json({ error: 'Failed to create lead' });
